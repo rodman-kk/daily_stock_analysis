@@ -37,8 +37,10 @@ import { useWatchlist } from '../hooks/useWatchlist';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { localizeSkill } from '../locales/strategyText';
 import type { SetupStatusResponse } from '../types/systemConfig';
+import { localizeSetupStatus } from '../utils/systemConfigI18n';
 import { getSampleAnalysisReport } from '../data/sampleReport';
 import { normalizeReportLanguage } from '../utils/reportLanguage';
+import { localizeMarketReviewStageMessage } from '../utils/marketReviewStageMessage';
 import type {
   AnalyzeAsyncResponse,
   HistoryItem,
@@ -76,6 +78,8 @@ const TODAY_ANALYSIS_PAGE_SIZE = 100;
 const WATCHLIST_HISTORY_LOOKUP_CONCURRENCY = 4;
 const TASK_PANEL_COLLAPSED_STORAGE_KEY = 'dsa.home.taskPanelCollapsed';
 const SERVER_LOCAL_DATE_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+const FALLBACK_EXCHANGE_QUALIFIED_CODE_RE = /^(?:(?:sh|sz|csi)\.?\d{5,6}|\d{5,6}\.(?:sh|ss|sz|csi))$/i;
+const FALLBACK_INDEX_ONLY_CODE_RE = /^(?:(?:sh\.?000\d{3}|000\d{3}\.(?:sh|ss))|(?:sz\.?(?:399|980)\d{3}|(?:399|980)\d{3}\.sz)|(?:csi\.?\d{6}|\d{6}\.csi))$/i;
 
 type BatchAnalyzeStatus = {
   variant: 'success' | 'warning' | 'danger';
@@ -257,6 +261,12 @@ const HomePage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const { language: uiLanguage, t } = useUiLanguage();
+  const uiLanguageRef = useRef(uiLanguage);
+  const translateRef = useRef(t);
+  // Keep asynchronous market-review callbacks aligned with the latest render.
+  // Updating during render avoids a language-switch race before an effect runs.
+  uiLanguageRef.current = uiLanguage;
+  translateRef.current = t;
   const {
     index: stockIndexItems,
     fallback: isStockIndexFallback,
@@ -290,6 +300,11 @@ const HomePage: React.FC = () => {
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [samplePreviewOpen, setSamplePreviewOpen] = useState(false);
+  // issue #1661（OR-COR-278fd558）：手机上点行会关闭并卸载历史抽屉，日期必须
+  // 寄存在本组件（不随抽屉卸载），重开抽屉才能回到所选日期。
+  const [dailyHistoryDate, setDailyHistoryDate] = useState(() => getTodayInShanghai());
+  // 同理：各日期的滚动位置也寄存在这里，重开抽屉才能回到原位置（而非顶部）。
+  const dailyHistoryScrollMemory = useRef<Record<string, number>>({});
   const [isSubmittingMarketReview, setIsSubmittingMarketReview] = useState(false);
   const [marketReviewNotice, setMarketReviewNotice] = useState<MarketReviewNotice>(null);
   const [marketReviewError, setMarketReviewError] = useState<ParsedApiError | null>(null);
@@ -318,20 +333,32 @@ const HomePage: React.FC = () => {
   const [isLoadingTodayAnalysisItems, setIsLoadingTodayAnalysisItems] = useState(false);
   const [todayAnalysisLoadFailed, setTodayAnalysisLoadFailed] = useState(false);
   const [todayAnalysisRefreshVersion, setTodayAnalysisRefreshVersion] = useState(0);
+  const [isHistoryInitialLoadSettled, setIsHistoryInitialLoadSettled] = useState(false);
   const [isStockBarInitialLoadSettled, setIsStockBarInitialLoadSettled] = useState(false);
+  const [pendingDeepLink, setPendingDeepLink] = useState<{ code: string; token: number } | null>(null);
   const [completedTaskRefreshPendingCounts, setCompletedTaskRefreshPendingCounts] = useState<Map<string, number>>(
     new Map(),
   );
   const [strategyInitialFocus, setStrategyInitialFocus] = useState<'selected' | 'first' | 'last' | null>(null);
   const duplicateBannerTimer = useRef<number | null>(null);
   const marketReviewPollTimer = useRef<number | null>(null);
+  const marketReviewPollSessionRef = useRef(0);
+  const marketReviewPollSeqRef = useRef(0);
+  const marketReviewAppliedSeqRef = useRef(0);
+  const marketReviewMaxProgressRef = useRef<number | null>(null);
+  const historyLoadStartedRef = useRef(false);
   const stockBarLoadStartedRef = useRef(false);
+  const lastHandledNavigationKeyRef = useRef<string | null>(null);
+  const deepLinkRequestSeqRef = useRef(0);
+  const selectedReportIdRef = useRef<number | undefined>(undefined);
   const taskPanelPreferenceSettledRef = useRef(readTaskPanelCollapsedPreference() !== null);
   const dashboardScrollRef = useRef<HTMLElement | null>(null);
   const strategyMenuRef = useRef<HTMLDivElement | null>(null);
   const strategyButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const stopMarketReviewPolling = useCallback(() => {
+    marketReviewPollSessionRef.current += 1;
+    marketReviewMaxProgressRef.current = null;
     if (marketReviewPollTimer.current !== null) {
       window.clearInterval(marketReviewPollTimer.current);
       marketReviewPollTimer.current = null;
@@ -365,6 +392,8 @@ const HomePage: React.FC = () => {
     duplicateErrorResolvedValue,
     error,
     isAnalyzing,
+    historyItems,
+    isLoadingHistory,
     selectedReport,
     isLoadingReport,
     isHistoryTrendOpen,
@@ -386,6 +415,7 @@ const HomePage: React.FC = () => {
     loadMarketReviewHistory,
     refreshMarketReviewHistory,
     selectHistoryItem,
+    cancelPendingReportSelection,
     submitAnalysis,
     notify,
     setNotify,
@@ -406,6 +436,12 @@ const HomePage: React.FC = () => {
     loadStockBar,
     refreshStockBar,
   } = useHomeDashboardState();
+  selectedReportIdRef.current = selectedReport?.meta.id;
+
+  const cancelPendingDeepLink = useCallback(() => {
+    deepLinkRequestSeqRef.current += 1;
+    setPendingDeepLink(null);
+  }, []);
 
   const localizedInputError = useMemo(
     () => localizeStockPoolInputError(
@@ -612,7 +648,7 @@ const HomePage: React.FC = () => {
     if (!setupStatus) {
       return '';
     }
-    const requiredNeedsAction = setupStatus.checks
+    const requiredNeedsAction = localizeSetupStatus(setupStatus, uiLanguage)!.checks
       .filter((check) => check.required && check.status === 'needs_action')
       .map((check) => check.title);
     return requiredNeedsAction.slice(0, 3).join(uiLanguage === 'en' ? ', ' : '、');
@@ -677,6 +713,16 @@ const HomePage: React.FC = () => {
     onCompletedTaskDataRefreshStarted: handleCompletedTaskDataRefreshStarted,
     onCompletedTaskDataRefreshed: handleCompletedTaskDataRefreshed,
   });
+
+  useEffect(() => {
+    if (isLoadingHistory) {
+      historyLoadStartedRef.current = true;
+      return;
+    }
+    if (historyLoadStartedRef.current || historyItems.length > 0) {
+      setIsHistoryInitialLoadSettled(true);
+    }
+  }, [historyItems.length, isLoadingHistory]);
 
   useEffect(() => {
     if (isLoadingStockBar) {
@@ -817,11 +863,12 @@ const HomePage: React.FC = () => {
   }, [stopMarketReviewPolling]);
 
   const handleHistoryItemClick = useCallback((recordId: number) => {
+    cancelPendingDeepLink();
     setSamplePreviewOpen(false);
     clearMarketReviewState();
     void selectHistoryItem(recordId);
     setSidebarOpen(false);
-  }, [clearMarketReviewState, selectHistoryItem]);
+  }, [cancelPendingDeepLink, clearMarketReviewState, selectHistoryItem]);
 
   const handleRefreshWatchlist = useCallback(async () => {
     await Promise.all([
@@ -831,23 +878,8 @@ const HomePage: React.FC = () => {
     setWatchlistHistoryRetryVersion((version) => version + 1);
   }, [refreshStockBar, refreshWatchlist]);
 
-  const [isDeletingStock, setIsDeletingStock] = useState(false);
-  const handleDeleteStock = useCallback(async (stockCode: string) => {
-    if (isDeletingStock) return;
-    setIsDeletingStock(true);
-    try {
-      await historyApi.deleteByCode(stockCode);
-      await refreshStockBar();
-      await refreshHistory(true);
-      if (stockCode === 'MARKET') {
-        await refreshMarketReviewHistory(false);
-      }
-    } catch {
-      // error silently ignored
-    } finally {
-      setIsDeletingStock(false);
-    }
-  }, [isDeletingStock, refreshMarketReviewHistory, refreshStockBar, refreshHistory]);
+  // issue #1661（维护者 spec 2）：按日回看为只读视图，「删除该股票全部历史」
+  // 的批量删除入口不再挂在历史区列表上（后端 deleteByCode API 保持向后兼容）。
 
   const handleSubmitAnalysis = useCallback(
     (
@@ -857,6 +889,7 @@ const HomePage: React.FC = () => {
       analysisSkills?: string[],
       originalQueryOverride?: string,
     ) => {
+      cancelPendingDeepLink();
       setSamplePreviewOpen(false);
       void submitAnalysis({
         stockCode,
@@ -866,7 +899,7 @@ const HomePage: React.FC = () => {
         skills: analysisSkills ?? selectedAnalysisSkills,
       });
     },
-    [query, selectedAnalysisSkills, submitAnalysis],
+    [cancelPendingDeepLink, query, selectedAnalysisSkills, submitAnalysis],
   );
 
   useEffect(() => {
@@ -875,15 +908,180 @@ const HomePage: React.FC = () => {
     const queryCode = !stateCode ? (new URLSearchParams(location.search).get('stock') || '').trim() : '';
     const stockCode = stateCode || queryCode;
     if (!stockCode) {
+      lastHandledNavigationKeyRef.current = null;
       return;
     }
+    const navKey = `${location.key}:${location.pathname}:${location.search}:${stateCode}:${Boolean(state?.autoAnalyze)}`;
+    if (lastHandledNavigationKeyRef.current === navKey) {
+      return;
+    }
+    lastHandledNavigationKeyRef.current = navKey;
     const stockName = typeof state?.stockName === 'string' ? state.stockName.trim() : '';
     setQuery(stockCode);
     navigate(location.pathname, { replace: true, state: null });
     if (state?.autoAnalyze) {
+      cancelPendingDeepLink();
       handleSubmitAnalysis(stockCode, stockName || undefined, 'import', state.skills);
+      return;
     }
-  }, [handleSubmitAnalysis, location.pathname, location.search, location.state, navigate, setQuery]);
+    const token = ++deepLinkRequestSeqRef.current;
+    setPendingDeepLink({ code: stockCode, token });
+  }, [cancelPendingDeepLink, handleSubmitAnalysis, location.key, location.pathname, location.search, location.state, navigate, setQuery]);
+
+  useEffect(() => {
+    if (
+      !pendingDeepLink
+      || !isStockIndexReady
+      || !isHistoryInitialLoadSettled
+      || !isStockBarInitialLoadSettled
+      || isLoadingHistory
+      || isLoadingStockBar
+    ) {
+      return undefined;
+    }
+
+    const rawCode = pendingDeepLink.code.trim();
+    const requestToken = pendingDeepLink.token;
+    if (!rawCode || rawCode.toUpperCase() === 'MARKET') {
+      setPendingDeepLink(null);
+      return undefined;
+    }
+
+    const foldedRawCode = rawCode.toLowerCase();
+    const isFallbackExchangeQualified = isStockIndexFallback && FALLBACK_EXCHANGE_QUALIFIED_CODE_RE.test(rawCode);
+    const isFallbackIndexOnly = isStockIndexFallback && FALLBACK_INDEX_ONLY_CODE_RE.test(rawCode);
+    const identity = isFallbackExchangeQualified ? null : getWatchlistCodeIdentity(rawCode);
+    const targetKey = identity?.key ?? '';
+    if (!isFallbackExchangeQualified && (!targetKey || targetKey === 'MARKET')) {
+      setPendingDeepLink(null);
+      return undefined;
+    }
+
+    const matchesDeepLinkRecord = (
+      item: { stockCode: string; reportType?: string | null; assetType?: AssetAwareAssetType | null },
+      allowSingleBackendMatch = false,
+    ): boolean => {
+      if (item.stockCode === 'MARKET' || item.reportType === 'market_review') {
+        return false;
+      }
+      if (isFallbackIndexOnly) {
+        if (item.assetType !== 'index') {
+          return false;
+        }
+        return item.stockCode.trim().toLowerCase() === foldedRawCode || allowSingleBackendMatch;
+      }
+      if (isFallbackExchangeQualified) {
+        if (item.assetType === 'index') {
+          return item.stockCode.trim().toLowerCase() === foldedRawCode || allowSingleBackendMatch;
+        }
+        if (allowSingleBackendMatch) {
+          return getStockCodeKey(item.stockCode, item.assetType) === getStockCodeKey(rawCode, 'stock');
+        }
+        return false;
+      }
+      return getStockCodeKey(item.stockCode, item.assetType) === targetKey;
+    };
+
+    const applyResolvedDeepLink = (recordId: number | undefined) => {
+      if (requestToken !== deepLinkRequestSeqRef.current) {
+        return;
+      }
+      setPendingDeepLink(null);
+      if (recordId === undefined) {
+        return;
+      }
+      setSamplePreviewOpen(false);
+      clearMarketReviewState();
+      if (selectedReportIdRef.current === recordId) {
+        cancelPendingReportSelection();
+      } else {
+        void selectHistoryItem(recordId);
+      }
+    };
+
+    let localMatchedId: number | undefined;
+    if (isFallbackExchangeQualified) {
+      for (const item of stockBarItems) {
+        if (matchesDeepLinkRecord(item)) {
+          if (localMatchedId === undefined || item.id > localMatchedId) {
+            localMatchedId = item.id;
+          }
+        }
+      }
+    } else {
+      const stockBarMatch = stockBarItemByCode.get(targetKey);
+      if (stockBarMatch && stockBarMatch.reportType !== 'market_review') {
+        localMatchedId = stockBarMatch.id;
+      }
+    }
+    for (const item of historyItems) {
+      if (!matchesDeepLinkRecord(item)) {
+        continue;
+      }
+      if (localMatchedId === undefined || item.id > localMatchedId) {
+        localMatchedId = item.id;
+      }
+    }
+
+    if (localMatchedId !== undefined && !stockBarRefreshFailed) {
+      applyResolvedDeepLink(localMatchedId);
+      return undefined;
+    }
+
+    let isCanceled = false;
+    const abortController = new AbortController();
+    const lookupCode = identity?.assetType === 'index' ? identity.key : rawCode;
+    void (async () => {
+      try {
+        const response = await historyApi.getList(
+          { stockCode: lookupCode, limit: 1 },
+          { signal: abortController.signal },
+        );
+        if (isCanceled || requestToken !== deepLinkRequestSeqRef.current) {
+          return;
+        }
+        const singleReturnedItem = response.items.length === 1;
+        let remoteMatchedId: number | undefined;
+        for (const item of response.items) {
+          if (!matchesDeepLinkRecord(item, singleReturnedItem)) {
+            continue;
+          }
+          if (remoteMatchedId === undefined || item.id > remoteMatchedId) {
+            remoteMatchedId = item.id;
+          }
+        }
+        const resolvedId = localMatchedId !== undefined && remoteMatchedId !== undefined
+          ? Math.max(localMatchedId, remoteMatchedId)
+          : (remoteMatchedId ?? localMatchedId);
+        applyResolvedDeepLink(resolvedId);
+      } catch {
+        if (!isCanceled && requestToken === deepLinkRequestSeqRef.current) {
+          applyResolvedDeepLink(localMatchedId);
+        }
+      }
+    })();
+
+    return () => {
+      isCanceled = true;
+      abortController.abort();
+    };
+  }, [
+    cancelPendingReportSelection,
+    clearMarketReviewState,
+    getWatchlistCodeIdentity,
+    historyItems,
+    isHistoryInitialLoadSettled,
+    isLoadingHistory,
+    isLoadingStockBar,
+    isStockBarInitialLoadSettled,
+    isStockIndexFallback,
+    isStockIndexReady,
+    pendingDeepLink,
+    selectHistoryItem,
+    stockBarItemByCode,
+    stockBarItems,
+    stockBarRefreshFailed,
+  ]);
 
   const handleAskFollowUp = useCallback(() => {
     if (selectedReport?.meta.id === undefined || selectedReport.meta.reportType === 'market_review') {
@@ -901,6 +1099,7 @@ const HomePage: React.FC = () => {
       return;
     }
 
+    cancelPendingDeepLink();
     void submitAnalysis({
       stockCode: selectedReport.meta.stockCode,
       stockName: selectedReport.meta.stockName,
@@ -909,7 +1108,7 @@ const HomePage: React.FC = () => {
       forceRefresh: true,
       skills: selectedAnalysisSkills,
     });
-  }, [selectedAnalysisSkills, selectedReport, submitAnalysis]);
+  }, [cancelPendingDeepLink, selectedAnalysisSkills, selectedReport, submitAnalysis]);
 
   const openTaskRunFlow = useCallback((task: TaskInfo) => {
     const stock = task.stockName || task.stockCode || task.taskId;
@@ -937,41 +1136,107 @@ const HomePage: React.FC = () => {
   const pollMarketReviewStatus = useCallback(
     async (taskId: string) => {
       stopMarketReviewPolling();
+      const pollSessionId = marketReviewPollSessionRef.current;
+      marketReviewPollSeqRef.current = 0;
+      marketReviewAppliedSeqRef.current = 0;
+      marketReviewMaxProgressRef.current = null;
 
       const maxAttempts = 120;
       const intervalMs = 2000;
       let attempts = 0;
+      let inFlightRequests = 0;
+      let attemptLimitReached = false;
+
+      const isActivePollSession = () => pollSessionId === marketReviewPollSessionRef.current;
 
       const poll = async (): Promise<boolean> => {
+        if (!isActivePollSession()) {
+          return false;
+        }
+
         if (attempts >= maxAttempts) {
+          attemptLimitReached = true;
+          if (inFlightRequests > 0) {
+            return true;
+          }
           stopMarketReviewPolling();
           setMarketReviewReport(null);
           setMarketReviewPayload(null);
           setMarketReviewNotice({
             variant: 'danger',
-            title: t('home.marketReviewTimeout'),
-            message: t('home.marketReviewTimeoutMessage'),
+            title: translateRef.current('home.marketReviewTimeout'),
+            message: translateRef.current('home.marketReviewTimeoutMessage'),
           });
           scrollMarketReviewFeedbackIntoView();
           return false;
         }
 
         attempts += 1;
-
+        inFlightRequests += 1;
+        const pollSeq = ++marketReviewPollSeqRef.current;
         try {
           const status = await analysisApi.getStatus(taskId);
+          inFlightRequests -= 1;
+          if (!isActivePollSession()) {
+            return false;
+          }
+          const translate = translateRef.current;
+
           if (status.status === 'pending' || status.status === 'processing') {
+            const responseProgress = typeof status.progress === 'number' && Number.isFinite(status.progress)
+              ? status.progress
+              : null;
+            const maxProgress = marketReviewMaxProgressRef.current;
+            if (
+              pollSeq < marketReviewAppliedSeqRef.current
+              || (responseProgress !== null && maxProgress !== null && responseProgress < maxProgress)
+            ) {
+              return true;
+            }
+
+            marketReviewAppliedSeqRef.current = pollSeq;
+            if (responseProgress !== null) {
+              marketReviewMaxProgressRef.current = maxProgress === null
+                ? responseProgress
+                : Math.max(maxProgress, responseProgress);
+            }
+
             setMarketReviewReport(null);
             setMarketReviewPayload(null);
-            const progress = typeof status.progress === 'number'
-              ? `${status.progress}%`
-              : t('home.progressActive');
+            const progress = responseProgress !== null
+              ? `${responseProgress}%`
+              : translate('home.progressActive');
+            const stageMessage = localizeMarketReviewStageMessage(
+              status.message,
+              uiLanguageRef.current,
+            );
+            let noticeMessage: string;
+            if (status.region && stageMessage) {
+              noticeMessage = translate('home.taskStatusWithRegionAndMessage', {
+                status: status.status,
+                progress,
+                message: stageMessage,
+                region: status.region,
+              });
+            } else if (status.region) {
+              noticeMessage = translate('home.taskStatusWithRegion', {
+                status: status.status,
+                progress,
+                region: status.region,
+              });
+            } else if (stageMessage) {
+              noticeMessage = translate('home.taskStatusWithMessage', {
+                status: status.status,
+                progress,
+                message: stageMessage,
+              });
+            } else {
+              noticeMessage = translate('home.taskStatus', { status: status.status, progress });
+            }
             setMarketReviewNotice({
               variant: 'warning',
-              title: t('home.marketReviewInProgress'),
-              message: status.region
-                ? t('home.taskStatusWithRegion', { status: status.status, progress, region: status.region })
-                : t('home.taskStatus', { status: status.status, progress }),
+              title: translate('home.marketReviewInProgress'),
+              message: noticeMessage,
             });
             return true;
           }
@@ -985,8 +1250,8 @@ const HomePage: React.FC = () => {
             setMarketReviewPayload(status.marketReviewPayload ?? null);
             setMarketReviewNotice({
               variant: 'success',
-              title: t('home.marketReviewCompleted'),
-              message: marketReviewText ? t('home.marketReviewCompletedWithReport') : t('home.marketReviewCompletedWithoutReport'),
+              title: translate('home.marketReviewCompleted'),
+              message: marketReviewText ? translate('home.marketReviewCompletedWithReport') : translate('home.marketReviewCompletedWithoutReport'),
             });
             setMarketReviewError(null);
             await refreshMarketReviewHistory(true);
@@ -1004,7 +1269,7 @@ const HomePage: React.FC = () => {
                   status: 500,
                   data: {
                     error: 'market_review_failed',
-                    message: status.error || t('home.marketReviewFailed'),
+                    message: status.error || translate('home.marketReviewFailed'),
                   },
                 },
               }),
@@ -1019,14 +1284,18 @@ const HomePage: React.FC = () => {
           setMarketReviewPayload(null);
           setMarketReviewNotice({
             variant: 'danger',
-            title: t('home.marketReviewUnknownStatus'),
-            message: t('home.unknownTaskStatus', { status: status.status }),
+            title: translate('home.marketReviewUnknownStatus'),
+            message: translate('home.unknownTaskStatus', { status: status.status }),
           });
           scrollMarketReviewFeedbackIntoView();
           return false;
         } catch (err: unknown) {
+          inFlightRequests -= 1;
+          if (!isActivePollSession()) {
+            return false;
+          }
           const parsed = getParsedApiError(err);
-          if (attempts >= maxAttempts) {
+          if (attemptLimitReached && inFlightRequests === 0) {
             stopMarketReviewPolling();
             setMarketReviewReport(null);
             setMarketReviewPayload(null);
@@ -1037,41 +1306,47 @@ const HomePage: React.FC = () => {
           }
           return true;
         }
-
-        return true;
       };
 
       if (await poll()) {
+        if (!isActivePollSession()) {
+          return;
+        }
         marketReviewPollTimer.current = window.setInterval(() => {
+          if (!isActivePollSession()) {
+            return;
+          }
           void poll().then((shouldContinue) => {
-            if (!shouldContinue) {
+            if (!shouldContinue && isActivePollSession()) {
               stopMarketReviewPolling();
             }
           });
         }, intervalMs);
       }
     },
-    [refreshMarketReviewHistory, scrollMarketReviewFeedbackIntoView, stopMarketReviewPolling, t],
+    [refreshMarketReviewHistory, scrollMarketReviewFeedbackIntoView, stopMarketReviewPolling],
   );
 
   const handleTriggerMarketReview = useCallback(async () => {
+    cancelPendingDeepLink();
     setSamplePreviewOpen(false);
     setIsSubmittingMarketReview(true);
-    setMarketReviewNotice(null);
     setMarketReviewError(null);
-    setMarketReviewReport(null);
-    setMarketReviewPayload(null);
     scrollMarketReviewFeedbackIntoView();
     try {
       const result = await analysisApi.triggerMarketReview({
         sendNotification: notify,
         regions: marketReviewRegionOverride,
       });
+      stopMarketReviewPolling();
+      setMarketReviewNotice(null);
+      setMarketReviewReport(null);
+      setMarketReviewPayload(null);
       setMarketReviewNotice({
         variant: 'success',
-        title: t('home.marketReviewSubmitted'),
-        message: t('home.marketReviewSubmittedWithRegion', {
-          message: result.message,
+        title: translateRef.current('home.marketReviewSubmitted'),
+        message: translateRef.current('home.marketReviewSubmittedWithRegion', {
+          message: localizeMarketReviewStageMessage(result.message, uiLanguageRef.current),
           region: result.region,
         }),
       });
@@ -1082,12 +1357,18 @@ const HomePage: React.FC = () => {
       }
     } catch (err: unknown) {
       setMarketReviewError(getParsedApiError(err));
-      setMarketReviewNotice(null);
       scrollMarketReviewFeedbackIntoView();
     } finally {
       setIsSubmittingMarketReview(false);
     }
-  }, [marketReviewRegionOverride, notify, pollMarketReviewStatus, scrollMarketReviewFeedbackIntoView, t]);
+  }, [
+    cancelPendingDeepLink,
+    marketReviewRegionOverride,
+    notify,
+    pollMarketReviewStatus,
+    scrollMarketReviewFeedbackIntoView,
+    stopMarketReviewPolling,
+  ]);
 
   const todayDateKey = getTodayInShanghai();
   useEffect(() => {
@@ -1403,32 +1684,28 @@ const HomePage: React.FC = () => {
     watchlistState.watchlistCodes,
   ]);
 
-  const mergedStockBarItems = useMemo<StockBarItem[]>(() => {
+  // issue #1661（OR-COM-91cc3feb）：旧个股栏把最近一份大盘复盘注入历史区
+  // （MARKET 行），按日列表替换后由日期回看面板固定入口承接，入口不丢。
+  const marketReviewEntry = useMemo(() => {
     const latestMarketReview = marketReviewHistoryItems[0];
-    const stockItems = stockBarItems.filter((item) => item.stockCode !== 'MARKET');
     if (!latestMarketReview) {
-      return stockItems;
+      return null;
     }
-
-    const marketReviewItem: StockBarItem = {
+    return {
       id: latestMarketReview.id,
-      stockCode: 'MARKET',
-      stockName: latestMarketReview.stockName || t('home.marketReview'),
-      reportType: 'market_review',
-      sentimentScore: latestMarketReview.sentimentScore,
-      operationAdvice: latestMarketReview.operationAdvice,
-      analysisCount: Math.max(marketReviewHistoryItems.length, 1),
-      lastAnalysisTime: latestMarketReview.createdAt,
-      modelUsed: latestMarketReview.modelUsed,
-      marketPhaseSummary: latestMarketReview.marketPhaseSummary,
+      name: latestMarketReview.stockName || t('home.marketReview'),
+      createdAt: latestMarketReview.createdAt,
     };
+  }, [marketReviewHistoryItems, t]);
 
-    return [marketReviewItem, ...stockItems].sort((left, right) => {
-      const leftTime = left.lastAnalysisTime ? Date.parse(left.lastAnalysisTime) : 0;
-      const rightTime = right.lastAnalysisTime ? Date.parse(right.lastAnalysisTime) : 0;
-      return rightTime - leftTime;
-    });
-  }, [marketReviewHistoryItems, stockBarItems, t]);
+  // 合并保留（main #2578 × issue #1661）：#2578 的「快捷试用」以旧历史区为空为显示
+  // 条件（原判据 mergedStockBarItems.length === 0）。本分支已用按日回看替换该栏、
+  // mergedStockBarItems 不复存在，这里用同一判据的等价表达：非大盘个股栏为空，
+  // 且没有可进入的大盘复盘。显示条件本身不变。
+  const hasLegacyHistoryEntries = useMemo(
+    () => marketReviewEntry !== null || stockBarItems.some((item) => item.stockCode !== 'MARKET'),
+    [marketReviewEntry, stockBarItems],
+  );
 
   const sidebarContent = useMemo(
     () => (
@@ -1456,14 +1733,14 @@ const HomePage: React.FC = () => {
           isLoadingTodayItems={isLoadingTodayAnalysisItems}
           todayLoadError={todayAnalysisLoadFailed}
           watchlistAnalyzedTodayCount={watchlistAnalyzedTodayCount}
-          historyItems={mergedStockBarItems}
-          isLoadingHistory={isLoadingStockBar}
           selectedStockCode={selectedReport?.meta.stockCode}
           selectedAssetType={selectedReport?.meta.assetType ?? null}
           selectedRecordId={selectedReport?.meta.id}
           onHistoryItemClick={handleHistoryItemClick}
-          onDeleteStock={handleDeleteStock}
-          isDeleting={isDeletingStock}
+          dailyHistoryDate={dailyHistoryDate}
+          onDailyHistoryDateChange={setDailyHistoryDate}
+          dailyHistoryScrollMemory={dailyHistoryScrollMemory}
+          marketReviewEntry={marketReviewEntry}
           className="flex-1"
         />
       </div>
@@ -1471,19 +1748,18 @@ const HomePage: React.FC = () => {
     [
       activeTasks,
       batchAnalyzeStatus,
+      dailyHistoryDate,
+      dailyHistoryScrollMemory,
       handleAnalyzeWatchlist,
-      handleDeleteStock,
       handleHistoryItemClick,
       handleRefreshWatchlist,
       handleTaskPanelCollapsedChange,
       isBatchAnalyzingWatchlist,
-      isDeletingStock,
-      isLoadingStockBar,
       isLoadingTodayAnalysisItems,
       isStockIndexReady,
       isTaskPanelCollapsed,
+      marketReviewEntry,
       todayAnalysisLoadFailed,
-      mergedStockBarItems,
       openTaskRunFlow,
       selectedReport?.meta.id,
       selectedReport?.meta.assetType,
@@ -1521,7 +1797,10 @@ const HomePage: React.FC = () => {
               <div className="relative min-w-0 flex-1">
                 <StockAutocomplete
                   value={query}
-                  onChange={setQuery}
+                  onChange={(nextQuery) => {
+                    cancelPendingDeepLink();
+                    setQuery(nextQuery);
+                  }}
                   onSubmit={(stockCode, stockName, selectionSource) => {
                     handleSubmitAnalysis(stockCode, stockName, selectionSource);
                   }}
@@ -1819,7 +2098,7 @@ const HomePage: React.FC = () => {
                     onClose={closeHistoryTrend}
                     onRangeChange={(range) => void setStockHistoryRange(range)}
                     onLoadMore={() => void loadMoreStockHistory()}
-                    onSelectRecord={(recordId) => void selectHistoryItem(recordId)}
+                    onSelectRecord={handleHistoryItemClick}
                     onRetry={() => void openHistoryTrend()}
                   />
                 ) : (
@@ -1902,7 +2181,7 @@ const HomePage: React.FC = () => {
                   </div>
                 ) : (
                   <div className="w-full max-w-2xl space-y-4">
-                    {mergedStockBarItems.length === 0 ? (
+                    {!hasLegacyHistoryEntries ? (
                       <div className="flex flex-wrap items-center justify-center gap-2">
                         <span className="inline-flex items-center gap-1 text-xs text-muted-text">
                           <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden="true" />

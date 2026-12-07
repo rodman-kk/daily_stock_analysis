@@ -532,6 +532,33 @@ describe('stockPoolStore', () => {
     expect(analysisApi.analyzeAsync).not.toHaveBeenCalled();
   });
 
+  it('accepts typed ASX suffix codes and normalizes them to upper case', async () => {
+    vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({
+      taskId: 'task-au-1',
+      stockCode: 'A2M.AX',
+      status: 'pending',
+      message: 'accepted',
+    } as never);
+
+    useStockPoolStore.getState().setQuery('a2m.ax');
+    await useStockPoolStore.getState().submitAnalysis();
+
+    const state = useStockPoolStore.getState();
+    expect(state.inputError).toBeUndefined();
+    expect(analysisApi.analyzeAsync).toHaveBeenCalledWith(expect.objectContaining({
+      stockCode: 'A2M.AX',
+    }));
+  });
+
+  it('rejects malformed ASX-like input before calling the API', async () => {
+    useStockPoolStore.getState().setQuery('TOOLONG7.AX');
+
+    await useStockPoolStore.getState().submitAnalysis();
+
+    expect(useStockPoolStore.getState().inputError).toBe('请输入有效的股票代码或股票名称');
+    expect(analysisApi.analyzeAsync).not.toHaveBeenCalled();
+  });
+
   it('accepts HK suffix codes from autocomplete without local validation errors', async () => {
     vi.mocked(analysisApi.analyzeAsync).mockResolvedValue({
       taskId: 'task-hk-1',
@@ -1261,6 +1288,96 @@ describe('stockPoolStore', () => {
     await useStockPoolStore.getState().refreshActiveTasks();
 
     expect(useStockPoolStore.getState().activeTasks).toEqual([updatedTask, newTask]);
+  });
+
+  it('does not let a stale active-task snapshot regress SSE progress or overwrite its stage message (OR-COR-d7087714)', async () => {
+    const staleSnapshot = createDeferred<TaskListResponse>();
+    const initialTask = createTask({
+      taskId: 'task-mr-progress',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'processing',
+      progress: 58,
+      message: '正在检索市场资讯与热点新闻...',
+    });
+    const sseAdvancedTask = createTask({
+      taskId: 'task-mr-progress',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'processing',
+      progress: 70,
+      message: '正在调用大模型生成复盘报告（等待模型响应）...',
+    });
+
+    useStockPoolStore.getState().syncTaskCreated(initialTask);
+    vi.mocked(analysisApi.getTasks).mockReturnValueOnce(staleSnapshot.promise);
+
+    const refreshPromise = useStockPoolStore.getState().refreshActiveTasks();
+
+    // SSE advances the task while the task-list snapshot request is in flight.
+    useStockPoolStore.getState().syncTaskUpdated(sseAdvancedTask);
+    expect(useStockPoolStore.getState().activeTasks).toEqual([sseAdvancedTask]);
+
+    // Stale snapshot resolves later with the older 58% state.
+    staleSnapshot.resolve(createTaskListResponse([initialTask]));
+    await refreshPromise;
+
+    expect(useStockPoolStore.getState().activeTasks).toEqual([sseAdvancedTask]);
+  });
+
+  it('preserves terminal status and newer same-progress SSE message against stale task-list snapshots (OR-COR-d7087714)', async () => {
+    const staleSnapshot = createDeferred<TaskListResponse>();
+    const processingTask = createTask({
+      taskId: 'task-mr-terminal',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'processing',
+      progress: 58,
+      message: '正在检索市场资讯与热点新闻...',
+    });
+    const completedTask = createTask({
+      taskId: 'task-mr-terminal',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'completed',
+      progress: 100,
+      message: '任务执行完成',
+    });
+    const sameProgressInitial = createTask({
+      taskId: 'task-mr-same-progress',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'processing',
+      progress: 70,
+      message: '正在检索市场资讯与热点新闻...',
+    });
+    const sameProgressNewer = createTask({
+      taskId: 'task-mr-same-progress',
+      stockCode: 'market_review',
+      stockName: '大盘复盘',
+      reportType: 'market_review',
+      status: 'processing',
+      progress: 70,
+      message: '正在调用大模型生成复盘报告（等待模型响应）...',
+    });
+
+    useStockPoolStore.getState().syncTaskCreated(processingTask);
+    useStockPoolStore.getState().syncTaskCreated(sameProgressInitial);
+    vi.mocked(analysisApi.getTasks).mockReturnValueOnce(staleSnapshot.promise);
+
+    const refreshPromise = useStockPoolStore.getState().refreshActiveTasks();
+    useStockPoolStore.getState().syncTaskUpdated(completedTask);
+    useStockPoolStore.getState().syncTaskUpdated(sameProgressNewer);
+
+    staleSnapshot.resolve(createTaskListResponse([processingTask, sameProgressInitial]));
+    await refreshPromise;
+
+    expect(useStockPoolStore.getState().activeTasks).toEqual([completedTask, sameProgressNewer]);
   });
 
   it('does not re-add dismissed tasks from backend reconciliation', async () => {

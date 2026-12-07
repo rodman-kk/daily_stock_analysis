@@ -103,7 +103,7 @@ const settingsHelpZhCN: SettingsHelpMap = {
   'settings.ai_model.LITELLM_MODEL': {
     title: '主模型',
     summary: '指定普通分析流程默认使用的 LLM 模型。',
-    usage: '推荐使用 provider/model 格式，例如 deepseek/deepseek-flash、gemini/gemini-3.6-flash 或 ollama/qwen3:8b。',
+    usage: '推荐使用 provider/model 格式，例如 deepseek/deepseek-flash、gemini/gemini-4-hydrogen 或 ollama/qwen3:8b。',
     valueNotes: [
       '系统配置优先级为 LITELLM_CONFIG > LLM_CHANNELS > legacy provider keys。',
       '如果留空，系统会尝试根据已配置的 API Key 或渠道声明自动推断。',
@@ -603,6 +603,34 @@ const settingsHelpZhCN: SettingsHelpMap = {
     ],
     impact: ['仅影响企微智能机器人的回复呈现形式，不影响命令处理逻辑。'],
     notes: ['官方限制：stream 消息需在 10 分钟内 finish。'],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_ENABLED': {
+    title: '企微智能机器人主动推送',
+    summary: '启用分析报告经通知体系主动推送到企微会话（Issue #755 Phase 2），默认关闭。',
+    usage: '先开启 WECOM_AIBOT_ENABLED 并配置 BOT_ID/SECRET，再设置 WECOM_AIBOT_PUSH_CHAT_ID，最后开启本开关。',
+    valueNotes: [
+      'false（默认）：不主动推送；对话式命令回复不受影响。',
+      'true：个股/日报等报告通知会额外推送到 WECOM_AIBOT_PUSH_CHAT_ID 指定会话。',
+    ],
+    impact: [
+      '在通知渠道链路中新增企微智能机器人推送渠道（可参与 NOTIFICATION_*_CHANNELS 路由）。',
+      '依赖长连接客户端运行；CLI/定时模式下首次推送时会自动拉起后台客户端。',
+    ],
+    notes: [
+      '目标会话须先与机器人建过会话（用户先发过消息），否则服务端会拒绝推送。',
+      '开启后需重启相关服务进程生效。',
+    ],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_CHAT_ID': {
+    title: '企微智能机器人推送目标会话',
+    summary: '主动推送渠道的目标会话 chatid；单聊填用户 userid，群聊填群 ID。',
+    usage: '从机器人收到消息的回调里获取 chatid 填入 WECOM_AIBOT_PUSH_CHAT_ID；WECOM_AIBOT_PUSH_ENABLED=true 时必填。',
+    valueNotes: [
+      '单聊会话：填用户的 userid（官方协议：单聊推送 chatid 即 userid）。',
+      '群聊会话：填群的 chatid。',
+    ],
+    impact: ['决定分析报告推送的目的地；为空时推送渠道不会激活。'],
+    notes: ['非超管创建的机器人收到的 userid 为密文，需原样透传，属官方协议限制。'],
   },
   'settings.notification.DINGTALK_WEBHOOK_URL': {
     title: '钉钉群机器人 Webhook',
@@ -1376,7 +1404,7 @@ const settingsHelpZhCN: SettingsHelpMap = {
     summary: '控制大盘分析功能的开关、支持的市场子集和配色方案。',
     usage: 'MARKET_REVIEW_ENABLED 开启大盘分析；DAILY_MARKET_CONTEXT_ENABLED 默认开启，会把当日大盘摘要用于个股分析 Prompt 与保守护栏；MARKET_REVIEW_REGION 支持输入逗号分隔的市场子集（如 cn,us,jp 或 cn,us,jp,kr），不传可回退为 cn；MARKET_REVIEW_COLOR_SCHEME 选择配色。',
     valueNotes: [
-      'cn 覆盖 A 股，hk 覆盖港股，us 覆盖美股，jp 覆盖日股，kr 覆盖韩股，tw 覆盖台股，both 覆盖全部六市场（cn,hk,us,jp,kr,tw），会增加请求次数和耗时；保留旧范围请填 cn,hk,us,jp,kr。',
+      'cn 覆盖 A 股，hk 覆盖港股，us 覆盖美股，jp 覆盖日股，kr 覆盖韩股，tw 覆盖台股，au 覆盖澳股，both 覆盖全部七个市场（cn,hk,us,jp,kr,tw,au），会增加请求次数和耗时；保留旧六市场范围请填 cn,hk,us,jp,kr,tw。',
       'MARKET_REVIEW_REGION 直接写入文本框，支持逗号分隔的子集；空值或非法值会回退到 cn。',
       '默认开启 DAILY_MARKET_CONTEXT_ENABLED；设为 false 后仍可生成大盘复盘报告，但个股分析不会读取大盘摘要或软化买入/加仓建议。',
       '配色方案影响大盘报告中指数涨跌的颜色显示：green_up 为绿涨红跌，red_up 为红涨绿跌。',
@@ -1470,7 +1498,7 @@ const settingsHelpEnUS: SettingsHelpMap = {
   'settings.ai_model.LITELLM_MODEL': {
     title: 'Primary Model',
     summary: 'Selects the default LLM model for regular analysis flows.',
-    usage: 'Use provider/model format, such as deepseek/deepseek-flash, gemini/gemini-3.6-flash, or ollama/qwen3:8b.',
+    usage: 'Use provider/model format, such as deepseek/deepseek-flash, gemini/gemini-4-hydrogen, or ollama/qwen3:8b.',
     valueNotes: [
       'Runtime priority is LITELLM_CONFIG > LLM_CHANNELS > legacy provider keys.',
       'When empty, the system tries to infer a model from available API keys or channels.',
@@ -1943,6 +1971,34 @@ const settingsHelpEnUS: SettingsHelpMap = {
     ],
     impact: ['Only affects how WeCom AI bot replies are presented; command handling is unchanged.'],
     notes: ['Official constraint: a stream message must finish within 10 minutes.'],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_ENABLED': {
+    title: 'WeCom AI Bot Push Channel',
+    summary: 'Push analysis reports to a WeCom session through the notification pipeline (Issue #755 Phase 2); off by default.',
+    usage: 'Enable WECOM_AIBOT_ENABLED with BOT_ID/SECRET first, set WECOM_AIBOT_PUSH_CHAT_ID, then turn on this switch.',
+    valueNotes: [
+      'false (default): no proactive push; conversational command replies are unaffected.',
+      'true: stock/daily report notifications are additionally pushed to the session set by WECOM_AIBOT_PUSH_CHAT_ID.',
+    ],
+    impact: [
+      'Adds the WeCom AI Bot push channel to the notification pipeline (routable via NOTIFICATION_*_CHANNELS).',
+      'Depends on the long-connection client; in CLI/scheduler mode the background client is lazy-started on first push.',
+    ],
+    notes: [
+      'The target session must exist (the user must have messaged the bot before), otherwise the server rejects the push.',
+      'Restart the relevant service process after saving.',
+    ],
+  },
+  'settings.notification.WECOM_AIBOT_PUSH_CHAT_ID': {
+    title: 'WeCom AI Bot Push Chat ID',
+    summary: 'Target session chatid for the push channel: the user userid for single chats, or the group chatid for group chats.',
+    usage: 'Copy the chatid from a bot callback frame into WECOM_AIBOT_PUSH_CHAT_ID; required when WECOM_AIBOT_PUSH_ENABLED=true.',
+    valueNotes: [
+      'Single chat: fill in the user userid (official protocol: single-chat pushes use the userid as chatid).',
+      'Group chat: fill in the group chatid.',
+    ],
+    impact: ['Decides where report pushes land; the push channel stays inactive while empty.'],
+    notes: ['For non-super-admin bots the userid arrives encrypted and must be passed through as-is (official protocol limit).'],
   },
   'settings.notification.DINGTALK_WEBHOOK_URL': {
     title: 'DingTalk Group Bot Webhook',
@@ -2702,7 +2758,7 @@ const settingsHelpEnUS: SettingsHelpMap = {
     summary: 'Controls the market review feature: on/off, market subset input, and color scheme.',
     usage: 'MARKET_REVIEW_ENABLED toggles market review; DAILY_MARKET_CONTEXT_ENABLED is on by default and controls whether the daily market summary is injected into stock-analysis prompts and conservative guardrails; MARKET_REVIEW_REGION accepts a comma-separated region subset (for example cn,us,jp or cn,us,jp,kr), and `both` keeps all supported markets; invalid or empty values fall back to `cn`; MARKET_REVIEW_COLOR_SCHEME selects colors.',
     valueNotes: [
-      'cn covers A-shares, hk covers Hong Kong, us covers US stocks, jp covers Japan, kr covers Korea, tw covers Taiwan, and both covers all six (cn,hk,us,jp,kr,tw), adding requests and latency. Use cn,hk,us,jp,kr to retain the previous scope.',
+      'cn covers A-shares, hk covers Hong Kong, us covers US stocks, jp covers Japan, kr covers Korea, tw covers Taiwan, au covers Australia, and both covers all seven (cn,hk,us,jp,kr,tw,au), adding requests and latency. Use cn,hk,us,jp,kr,tw to keep the previous six-market scope.',
       'MARKET_REVIEW_REGION is free-text input; you can enter a comma-separated subset like cn,us or cn,us,jp,kr.',
       'DAILY_MARKET_CONTEXT_ENABLED is enabled by default; set it to false to keep market review reports running without injecting the summary into stock analysis or softening buy/add advice.',
       'Color scheme affects how index changes are displayed: green_up = green for gains/red for losses; red_up = red for gains/green for losses.',
