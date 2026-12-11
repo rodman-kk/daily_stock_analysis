@@ -22,15 +22,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: 检查最近 12 小时是否已有成功运行
+      - name: 检查最近 12 小时是否已有运行（成功或仍在跑）
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          # 成功一次就够；还在跑/排队中的也算"已触发"，避免重复推送两条报告
           COUNT=$(gh api "repos/${{ github.repository }}/actions/workflows/00-daily-analysis.yml/runs?per_page=30" \
-            --jq '[.workflow_runs[] | select(.conclusion == "success") | select((.created_at | fromdateiso8601) > (now - 43200))] | length')
-          echo "最近 12 小时成功运行次数: $COUNT"
+            --jq '[.workflow_runs[] | select((.created_at | fromdateiso8601) > (now - 43200)) | select(.conclusion == "success" or .status == "in_progress" or .status == "queued" or .status == "waiting")] | length')
+          echo "最近 12 小时有效运行次数: $COUNT"
           if [ "$COUNT" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
