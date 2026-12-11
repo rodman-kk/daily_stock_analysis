@@ -1,0 +1,62 @@
+name: 每日分析看门狗
+
+# 目的：GitHub 的 schedule 是"尽力而为"——负载高时会延迟，甚至直接把这次触发丢弃。
+# 本仓库 2026-12-09、12-10 两次定时运行就是完全没有产生 run（不是失败，是没被调度）。
+# 主流程 17:07 一旦没跑成，这里在 18:37 检查"最近 12 小时有没有成功运行"，没有就补触发一次。
+
+on:
+  schedule:
+    - cron: '37 10 * * 1-5'   # UTC 10:37 = 北京时间 18:37
+  workflow_dispatch:
+
+permissions:
+  actions: write   # 补触发主流程需要
+  contents: read
+
+concurrency:
+  group: daily-analysis-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检查最近 12 小时是否已有成功运行
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          COUNT=$(gh api "repos/${{ github.repository }}/actions/workflows/00-daily-analysis.yml/runs?per_page=30" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success") | select((.created_at | fromdateiso8601) > (now - 43200))] | length')
+          echo "最近 12 小时成功运行次数: $COUNT"
+          if [ "$COUNT" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 补触发主流程
+        if: steps.check.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "最近 12 小时没有成功运行，补触发 00-daily-analysis.yml"
+          gh workflow run 00-daily-analysis.yml --repo "${{ github.repository }}" --ref main -f mode=full -f force_run=false
+
+      - name: 看门狗异常告警
+        if: failure()
+        env:
+          WECHAT_WEBHOOK_URL: ${{ secrets.WECHAT_WEBHOOK_URL }}
+        run: |
+          python - <<'PY'
+          import os, json, urllib.request
+          hook = (os.environ.get("WECHAT_WEBHOOK_URL") or "").strip()
+          if not hook:
+              print("未配置 WECHAT_WEBHOOK_URL，跳过告警")
+              raise SystemExit(0)
+          msg = {"msgtype": "text", "text": {"content": "⚠️ 股票分析看门狗执行异常，今日可能没有推送，请到 GitHub Actions 检查"}}
+          req = urllib.request.Request(hook, data=json.dumps(msg, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"})
+          print(urllib.request.urlopen(req, timeout=20).read().decode())
+          PY
