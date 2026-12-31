@@ -1,12 +1,16 @@
 name: 每日分析看门狗
 
 # 目的：GitHub 的 schedule 是"尽力而为"——负载高时会延迟，甚至直接把这次触发丢弃。
-# 本仓库 2026-12-09、12-10 两次定时运行就是完全没有产生 run（不是失败，是没被调度）。
-# 主流程 17:07 一旦没跑成，这里在 18:37 检查"最近 12 小时有没有成功运行"，没有就补触发一次。
+# 本仓库 2026-12-09、12-10 两次定时运行就是完全没有产生 run（不是失败，是没被调度）；
+# 2026-12-11 之后更是完全停止投递。
+# 对策：傍晚多打三个点，只要"当天（北京时间）还没有成功 / 进行中的主流程运行"，就补触发一次。
+# 一天多次打点的意义：单次 cron 被丢弃时不至于整天空跑。
 
 on:
   schedule:
-    - cron: '37 10 * * 1-5'   # UTC 10:37 = 北京时间 18:37
+    - cron: '17 8 * * 1-5'    # 北京 16:17
+    - cron: '17 10 * * 1-5'   # 北京 18:17
+    - cron: '17 11 * * 1-5'   # 北京 19:17
   workflow_dispatch:
 
 permissions:
@@ -22,16 +26,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: 检查最近 12 小时是否已有运行（成功或仍在跑）
+      - name: 检查今天（北京时间）是否已有运行（成功或仍在跑）
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          export CN_DAY=$(TZ='Asia/Shanghai' date +%Y-%m-%d)
+          echo "北京时间今天: $CN_DAY"
           # 成功一次就够；还在跑/排队中的也算"已触发"，避免重复推送两条报告
-          COUNT=$(gh api "repos/${{ github.repository }}/actions/workflows/00-daily-analysis.yml/runs?per_page=30" \
-            --jq '[.workflow_runs[] | select((.created_at | fromdateiso8601) > (now - 43200)) | select(.conclusion == "success" or .status == "in_progress" or .status == "queued" or .status == "waiting")] | length')
-          echo "最近 12 小时有效运行次数: $COUNT"
+          COUNT=$(gh api "repos/${{ github.repository }}/actions/workflows/00-daily-analysis.yml/runs?per_page=50" \
+            --jq '[.workflow_runs[]
+                   | select((((.created_at | fromdateiso8601) + 28800) | strftime("%Y-%m-%d")) == env.CN_DAY)
+                   | select(.conclusion == "success" or .status == "in_progress" or .status == "queued" or .status == "waiting")]
+                  | length')
+          echo "今天有效运行次数: $COUNT"
           if [ "$COUNT" -gt 0 ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
